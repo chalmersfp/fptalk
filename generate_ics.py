@@ -1,15 +1,84 @@
 import os.path
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Iterator
 from zoneinfo import ZoneInfo
 
 import frontmatter
 import markdown
 from bs4 import BeautifulSoup
-from icalendar import Calendar, Event
-from pathlib import Path
-from typing import Iterator
+from icalendar import Calendar, Event, vText
 
-tz = ZoneInfo("Europe/Stockholm")
+TZ = ZoneInfo("Europe/Stockholm")
+NO_VALUE = object()
+ID = lambda x: x
+
+
+class Seminar:
+
+    def __init__(self, path: Path):
+        self.path: Path = path
+        self.post: frontmatter.Post = frontmatter.load(path)
+        self.metadata: dict[str, object] = self.post.metadata
+
+    def _meta[A](self, key: str, default: A = NO_VALUE, transform: Callable = ID) -> A:
+        value = self.metadata.get(key, default)
+        if value is NO_VALUE:
+            raise RuntimeError(f'Missing required metadata {key}')
+        return transform(value)
+
+    @property
+    def body_html(self) -> str:
+        return markdown.markdown(self.post.content)
+
+    @property
+    def body_plain(self) -> str:
+        return self.post.content
+
+    @property
+    def title_html(self) -> str:
+        return self._meta('title', transform=markdown_inline)
+
+    @property
+    def title_plain(self) -> str:
+        return plainify(self.title_html)
+
+    @property
+    def speaker_html(self) -> str:
+        return self._meta('speaker', transform=markdown_inline)
+
+    @property
+    def speaker_plain(self) -> str:
+        return plainify(self.speaker_html)
+
+    @property
+    def place(self) -> str:
+        return self._meta('place')
+
+    @property
+    def start_time(self) -> datetime:
+        return self._meta('date', transform=with_tz).astimezone(timezone.utc)
+
+    @property
+    def end_time(self) -> datetime:
+        duration = timedelta(minutes=self._meta('duration', default=60))
+        return self.start_time + duration
+
+    @property
+    def lastchange(self) -> datetime:
+        return datetime.fromtimestamp(os.path.getmtime(self.path))
+
+    @property
+    def announced_start(self) -> str:
+        return self.start_time.astimezone(TZ).strftime('%H:%M (%Z) on %B %d')
+
+    def announced_place(self, html: bool) -> str:
+        place: str = self.place
+        if online := self._meta('online', None):
+            place += ' or online '
+            place += f'<a href="{online}">{online}</a>' if html else online
+            place += ' (Password: fptalk)'
+        return place
 
 
 def plainify(html: str) -> str:
@@ -30,6 +99,17 @@ def urlify(s: str) -> str:
     return ''.join(map(transform, s))
 
 
+def markdown_inline(source: str) -> str:
+    """Render inline Markdown without the surrounding paragraph."""
+    soup = BeautifulSoup(markdown.markdown(source), 'html.parser')
+
+    paragraph, *other = soup.contents
+    if other or getattr(paragraph, 'name') != 'p':
+        raise ValueError('Expected a single paragraph of inline Markdown.')
+
+    return paragraph.decode_contents()
+
+
 def with_tz(d: datetime) -> datetime:
     return datetime(
         d.year,
@@ -37,7 +117,7 @@ def with_tz(d: datetime) -> datetime:
         d.day,
         d.hour,
         d.minute,
-        tzinfo=tz,
+        tzinfo=TZ,
     )
 
 
@@ -53,47 +133,46 @@ def iterate_events(directory: Path) -> Iterator[Path]:
                 yield event
 
 
-def generate_event(path: Path) -> Event:
-    def meta[A](key: str, default=None, transform=None) -> A:
-        if key not in metadata and default is None:
-            raise RuntimeError(f'Missing required metadata {key}')
-        value = metadata.get(key, default)
-        if transform is not None:
-            value = transform(value)
-        return value
-
-    post = frontmatter.load(path)
-
-    metadata = post.metadata
-
-    text_body = post.content
-
-    html_title = markdown.markdown(meta('title'))
-    text_title = plainify(html_title)
-
-    html_speaker = markdown.markdown(meta('speaker'))
-    text_speaker = plainify(html_speaker)
-
+def generate_event(seminar: Seminar) -> Event:
     event = Event()
-    event.uid = f'{urlify(text_title)}@fp.chalmers.se'
-    event.summary = f'FP-Talk {text_speaker}'
-    event.location = meta('place')
+    event.uid = f'{urlify(seminar.title_plain)}@fp.chalmers.se'
+    event.summary = f'FP-Talk {seminar.speaker_plain}'
+    event.location = seminar.place
 
-    event.start = with_tz(meta('date')).astimezone(timezone.utc)
-    event.end = event.start + timedelta(minutes=meta('duration', default=60))
-    event.stamp = datetime.fromtimestamp(os.path.getmtime(path))
-
-    localtime = event.start.astimezone(tz)
-    description_timestring = localtime.strftime('%H (%Z) on %B %d')
+    event.start = seminar.start_time
+    event.end = seminar.end_time
+    event.stamp = seminar.lastchange
 
     event.description = f"""
-Time: {description_timestring}
-Place: {event.location}
-Speaker: {text_speaker}
+Time: {seminar.announced_start}
+Place: {seminar.place}
+Speaker: {seminar.speaker_plain}
 
-{text_title}
-{text_body}
+{seminar.title_plain}
+{seminar.body_plain}
     """.strip()
+
+    html_description = f"""
+    <html>
+    <body>
+    <p>
+        Time: {seminar.announced_start}<br>
+        Place: {seminar.announced_place(html=True)}<br>
+        Speaker: {seminar.speaker_html}
+    </p>
+    <p><b>{seminar.title_html}</b></p>
+    <div style="font-style: italic;">
+        {seminar.body_html}
+    </div>
+    </body>
+    </html>    
+    """.strip()
+    event.add(
+        'X-ALT-DESC',
+        vText(html_description, params={'FMTTYPE': 'text/html'}),
+        encode=False,
+    )
+
     return event
 
 
@@ -119,7 +198,7 @@ def convert_all(src: Path, dst: Path):
 
     for path in iterate_events(src):
         try:
-            event = generate_event(path)
+            event = generate_event(Seminar(path))
             all_events.append(event)
 
             parent_dir = dst / path.relative_to(src).parent / path.stem.lower()
