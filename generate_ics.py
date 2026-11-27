@@ -123,8 +123,8 @@ def with_tz(d: datetime) -> datetime:
 
 def iterate_events(directory: Path) -> Iterator[Path]:
     for subdir, _, events in directory.walk():
-        # Skip special "archive" page.
-        if subdir.name == 'archive':
+        # Skip special pages that are not talk collections from a specific year.
+        if not subdir.name.isnumeric():
             continue
 
         for event in events:
